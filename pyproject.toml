@@ -9,4 +9,5 @@ dependencies = [
     "pillow>=12.2.0",
     "requests>=2.34.2",
     "websockets>=16.0",
+    "winotify>=1.1.0",
 ]

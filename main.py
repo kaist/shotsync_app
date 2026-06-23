@@ -2,12 +2,18 @@ import customtkinter as ctk
 import requests
 import json
 import os
+import re
+import time
+import queue
 import threading
 import asyncio
 import websockets
+from tkinter import filedialog
 from urllib.request import urlopen
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app")
+
+NOTIFICATION_INTERVAL = 120  # сек: окно подавления повторных уведомлений
 
 class App:
     def __init__(self, root):
@@ -15,6 +21,7 @@ class App:
         self.base_url = "http://127.0.0.1:80"
         self.auth_file = os.path.join(DATA_DIR, "auth_data.json")
         self.avatar_file = os.path.join(DATA_DIR, "avatar.jpg")
+        self.settings_file = os.path.join(DATA_DIR, "settings.json")
         
         # Данные пользователя
         self.api_key = None
@@ -28,6 +35,18 @@ class App:
         # UI элементы для обновления
         self.status_indicator = None
         self.status_text = None
+        self.save_path_label = None
+        self.downloads_frame = None
+        
+        # Прием файлов
+        self.save_path = None
+        self.downloads = []
+        self.download_queue = queue.Queue()
+        self.download_worker_started = False
+        self.last_notification_ts = 0.0
+        
+        # Очередь UI-обновлений (Tkinter не потокобезопасен)
+        self.ui_queue = queue.Queue()
         
         # Настройка темы
         ctk.set_appearance_mode("dark")
@@ -35,6 +54,9 @@ class App:
         
         # Проверяем сохраненные данные
         self.load_auth_data()
+        self.load_settings()
+        self.ensure_download_worker()
+        self.root.after(100, self.pump_ui)
         
         if self.is_logged_in():
             self.create_logged_in_ui()
@@ -65,6 +87,37 @@ class App:
         }
         with open(self.auth_file, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+    
+    def default_save_path(self):
+        return os.path.join(os.path.expanduser("~"), "ShotSync")
+    
+    def load_settings(self):
+        self.save_path = self.default_save_path()
+        if os.path.exists(self.settings_file):
+            try:
+                with open(self.settings_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                saved = data.get('save_path')
+                if saved:
+                    self.save_path = saved
+            except Exception:
+                pass
+    
+    def save_settings(self):
+        data = {'save_path': self.save_path}
+        with open(self.settings_file, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    
+    def choose_save_path(self):
+        selected = filedialog.askdirectory(
+            initialdir=self.save_path or os.path.expanduser("~"),
+            title="Выберите папку для сохранения файлов",
+        )
+        if selected:
+            self.save_path = selected
+            self.save_settings()
+            if self.save_path_label is not None and self.save_path_label.winfo_exists():
+                self.save_path_label.configure(text=self.save_path)
     
     def download_avatar(self, avatar_url):
         if not avatar_url:
@@ -189,6 +242,181 @@ class App:
             shooting = data.get('shooting')
             print(f"Съемка обновлена: {shooting}")
             # TODO: Обновить UI с информацией о съемке
+        elif msg_type == 'photo.added':
+            self.handle_photo_added(data)
+    
+    def enqueue_ui(self, fn):
+        """Поставить UI-обновление в очередь главного потока"""
+        self.ui_queue.put(fn)
+    
+    def pump_ui(self):
+        """Выполнить накопленные UI-обновления в главном потоке"""
+        try:
+            while True:
+                fn = self.ui_queue.get_nowait()
+                try:
+                    fn()
+                except Exception as e:
+                    print(f"Ошибка обновления UI: {e}")
+        except queue.Empty:
+            pass
+        finally:
+            self.root.after(100, self.pump_ui)
+    
+    def handle_photo_added(self, data):
+        """Новый файл в фотосессии: ставим в очередь загрузки"""
+        photo = data.get('photo') or {}
+        camera = (photo.get('source_label') or '').strip()
+        name = photo.get('name') or f"file_{photo.get('id')}"
+        record = {'name': name, 'camera': camera, 'status': 'queued', 'path': None}
+        self.downloads.append(record)
+        self.download_queue.put({'photo': photo, 'record': record})
+        self.enqueue_ui(lambda: self.add_download_row(record))
+        self.maybe_notify(name, camera)
+    
+    def ensure_download_worker(self):
+        if not self.download_worker_started:
+            self.download_worker_started = True
+            threading.Thread(target=self.download_worker, daemon=True).start()
+    
+    def download_worker(self):
+        while True:
+            item = self.download_queue.get()
+            try:
+                if item is not None:
+                    self.process_download(item)
+            except Exception as e:
+                print(f"Сбой обработчика загрузок: {e}")
+            finally:
+                self.download_queue.task_done()
+    
+    def process_download(self, item):
+        photo = item['photo']
+        record = item['record']
+        name = record['name']
+        camera = record['camera']
+        url = photo.get('url') or photo.get('video_url') or photo.get('thumb_url')
+        
+        self.set_download_status(record, 'downloading')
+        if not url:
+            print(f"Нет URL для файла {name}")
+            self.set_download_status(record, 'error')
+            return
+        if url.startswith('/'):
+            url = self.base_url + url
+        
+        target_dir = self.save_path or self.default_save_path()
+        if camera:
+            target_dir = os.path.join(target_dir, self.sanitize_name(camera))
+        
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            target_path = self.unique_path(os.path.join(target_dir, self.sanitize_name(name)))
+            with requests.get(url, stream=True, timeout=60) as response:
+                response.raise_for_status()
+                with open(target_path, 'wb') as f:
+                    for chunk in response.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+            record['path'] = target_path
+            self.set_download_status(record, 'done')
+            print(f"Файл сохранен: {target_path}")
+        except Exception as e:
+            self.set_download_status(record, 'error')
+            print(f"Ошибка загрузки файла {name}: {e}")
+    
+    @staticmethod
+    def sanitize_name(value):
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', str(value)).strip().strip('.')
+        return cleaned or 'file'
+    
+    @staticmethod
+    def unique_path(path):
+        if not os.path.exists(path):
+            return path
+        base, ext = os.path.splitext(path)
+        index = 1
+        while True:
+            candidate = f"{base} ({index}){ext}"
+            if not os.path.exists(candidate):
+                return candidate
+            index += 1
+    
+    def maybe_notify(self, name, camera):
+        """Системное уведомление с подавлением частых повторов"""
+        now = time.monotonic()
+        if now - self.last_notification_ts < NOTIFICATION_INTERVAL:
+            return
+        self.last_notification_ts = now
+        sender = camera or "Камера"
+        threading.Thread(
+            target=self.show_notification, args=(name, sender), daemon=True
+        ).start()
+    
+    def show_notification(self, name, sender):
+        try:
+            from winotify import Notification
+            toast = Notification(
+                app_id="ShotSync",
+                title="Новый файл",
+                msg=f"{name} — от {sender}",
+            )
+            toast.show()
+        except Exception as e:
+            print(f"Не удалось показать уведомление: {e}")
+    
+    STATUS_DISPLAY = {
+        'queued': ('в очереди', 'gray', '●'),
+        'downloading': ('загрузка', '#2196F3', '▼'),
+        'done': ('готово', '#4CAF50', '✓'),
+        'error': ('ошибка', '#F44336', '✕'),
+    }
+    
+    def add_download_row(self, record):
+        if self.downloads_frame is None or not self.downloads_frame.winfo_exists():
+            return
+        text, color, icon = self.STATUS_DISPLAY.get(record['status'], self.STATUS_DISPLAY['queued'])
+        
+        row = ctk.CTkFrame(self.downloads_frame, corner_radius=6)
+        row.pack(fill="x", padx=5, pady=3)
+        
+        icon_label = ctk.CTkLabel(row, text=icon, width=24, font=ctk.CTkFont(size=14), text_color=color)
+        icon_label.pack(side="left", padx=(8, 4), pady=6)
+        
+        info = ctk.CTkFrame(row, fg_color="transparent")
+        info.pack(side="left", fill="x", expand=True)
+        
+        name_label = ctk.CTkLabel(info, text=record['name'], font=ctk.CTkFont(size=12, weight="bold"), anchor="w")
+        name_label.pack(fill="x")
+        
+        sub_label = ctk.CTkLabel(
+            info,
+            text=record['camera'] or "Без камеры",
+            font=ctk.CTkFont(size=10),
+            text_color="gray",
+            anchor="w",
+        )
+        sub_label.pack(fill="x")
+        
+        status_label = ctk.CTkLabel(row, text=text, font=ctk.CTkFont(size=10), text_color=color)
+        status_label.pack(side="right", padx=10)
+        
+        record['icon_widget'] = icon_label
+        record['status_widget'] = status_label
+    
+    def set_download_status(self, record, status):
+        record['status'] = status
+        
+        def update():
+            text, color, icon = self.STATUS_DISPLAY.get(status, self.STATUS_DISPLAY['queued'])
+            status_widget = record.get('status_widget')
+            icon_widget = record.get('icon_widget')
+            if status_widget is not None and status_widget.winfo_exists():
+                status_widget.configure(text=text, text_color=color)
+            if icon_widget is not None and icon_widget.winfo_exists():
+                icon_widget.configure(text=icon, text_color=color)
+        
+        self.enqueue_ui(update)
     
     def disconnect_websocket(self):
         """Закрытие вебсокета"""
@@ -374,9 +602,59 @@ class App:
         )
         logout_button.pack(side="right", padx=15, pady=10)
         
-        # Контент (пока пустой)
-        content_frame = ctk.CTkFrame(self.root)
-        content_frame.pack(fill="both", expand=True, padx=20, pady=20)
+        # Контент
+        content_frame = ctk.CTkFrame(self.root, fg_color="transparent")
+        content_frame.pack(fill="both", expand=True, padx=15, pady=15)
+        
+        # Настройки: папка сохранения
+        settings_frame = ctk.CTkFrame(content_frame, corner_radius=10)
+        settings_frame.pack(fill="x", pady=(0, 12))
+        
+        settings_title = ctk.CTkLabel(
+            settings_frame,
+            text="Папка сохранения",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
+        )
+        settings_title.pack(fill="x", padx=12, pady=(10, 4))
+        
+        path_row = ctk.CTkFrame(settings_frame, fg_color="transparent")
+        path_row.pack(fill="x", padx=12, pady=(0, 12))
+        
+        self.save_path_label = ctk.CTkLabel(
+            path_row,
+            text=self.save_path or self.default_save_path(),
+            font=ctk.CTkFont(size=11),
+            text_color="gray",
+            anchor="w",
+        )
+        self.save_path_label.pack(side="left", fill="x", expand=True)
+        
+        choose_button = ctk.CTkButton(
+            path_row,
+            text="Выбрать…",
+            command=self.choose_save_path,
+            width=90,
+            height=30,
+            font=ctk.CTkFont(size=12),
+        )
+        choose_button.pack(side="right", padx=(8, 0))
+        
+        # Очередь загрузок
+        downloads_title = ctk.CTkLabel(
+            content_frame,
+            text="Загрузки",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
+        )
+        downloads_title.pack(fill="x", pady=(0, 6))
+        
+        self.downloads_frame = ctk.CTkScrollableFrame(content_frame, corner_radius=10)
+        self.downloads_frame.pack(fill="both", expand=True)
+        
+        # Восстанавливаем уже известные загрузки
+        for record in self.downloads:
+            self.add_download_row(record)
     
     def on_logout(self):
         # Отключаем вебсокет
@@ -454,7 +732,7 @@ class App:
 def main():
     root = ctk.CTk()
     root.title("ShotSync")
-    root.geometry("400x380")
+    root.geometry("460x620")
     app = App(root)
     root.mainloop()
 
