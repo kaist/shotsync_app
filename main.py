@@ -12,10 +12,44 @@ import threading
 import asyncio
 import subprocess
 import websockets
+import platformdirs
 from tkinter import filedialog
 from urllib.request import urlopen
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app")
+APP_NAME = "ShotSync"
+
+
+def is_frozen():
+    # True when running from a PyInstaller-built .exe/.app
+    return getattr(sys, "frozen", False)
+
+
+def resource_path(name):
+    # Path to a resource bundled into the build (or next to the source when unfrozen)
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def build_mode():
+    # "portable" | "installer" -- read from a marker file bundled at build time
+    try:
+        with open(resource_path("build_mode.txt"), "r", encoding="utf-8") as f:
+            return f.read().strip().lower()
+    except Exception:
+        return "installer"
+
+
+def resolve_data_dir():
+    # portable -> "app" next to the .exe; installer -> per-user profile dir
+    if not is_frozen():
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "app")
+    if build_mode() == "portable":
+        return os.path.join(os.path.dirname(sys.executable), "app")
+    return platformdirs.user_data_dir(APP_NAME, appauthor=False)
+
+
+DATA_DIR = resolve_data_dir()
+os.makedirs(DATA_DIR, exist_ok=True)
 
 NOTIFICATION_INTERVAL = 120  # сек: окно подавления повторных уведомлений
 RETRY_INTERVAL = 30  # сек: период повторных попыток упавших загрузок
@@ -79,6 +113,7 @@ class App:
         self.root.after(100, self.pump_ui)
         self.setup_tray()
         self.root.bind("<Unmap>", self.on_minimize)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         
         if self.is_logged_in():
             self.create_logged_in_ui()
@@ -615,6 +650,12 @@ class App:
                 return Image.open(self.avatar_file).convert('RGB').resize((64, 64))
             except Exception:
                 pass
+        icon_png = find_icon("png")
+        if icon_png:
+            try:
+                return Image.open(icon_png).convert('RGBA').resize((64, 64))
+            except Exception:
+                pass
         image = Image.new('RGB', (64, 64), '#1f6aa5')
         ImageDraw.Draw(image).text((24, 20), "S", fill='white')
         return image
@@ -628,10 +669,8 @@ class App:
                 pystray.MenuItem("Выход", self.on_tray_quit),
             )
             self.tray_icon = pystray.Icon("ShotSync", self.tray_image(), "ShotSync", menu)
-            try:
-                self.tray_icon.run_detached()
-            except NotImplementedError:
-                threading.Thread(target=self.tray_icon.run, daemon=True).start()
+            # Демон-поток с run() — самый надёжный способ на всех ОС
+            threading.Thread(target=self.tray_icon.run, daemon=True).start()
         except Exception as e:
             print(f"Системный трей недоступен: {e}")
             self.tray_icon = None
@@ -645,6 +684,15 @@ class App:
                 self.root.after(10, self.root.withdraw)
         except Exception:
             pass
+    
+    def on_close(self):
+        # Крестик: гасим иконку трея и выходим
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+        self.root.destroy()
     
     def on_tray_open(self, icon=None, item=None):
         self.root.after(0, self.restore_window)
@@ -1002,10 +1050,35 @@ class App:
                 text_color="red"
             )
 
+def find_icon(ext):
+    # Look for a bundled icon (build root) or the source tree copy
+    for path in (resource_path(f"icon.{ext}"),
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "packaging", "icons", f"icon.{ext}")):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def set_window_icon(root):
+    try:
+        if IS_WINDOWS:
+            ico = find_icon("ico")
+            if ico:
+                root.iconbitmap(ico)
+        else:
+            png = find_icon("png")
+            if png:
+                from PIL import Image, ImageTk
+                root.iconphoto(True, ImageTk.PhotoImage(Image.open(png)))
+    except Exception as e:
+        print(f"Не удалось установить иконку окна: {e}")
+
+
 def main():
     root = ctk.CTk()
     root.title("ShotSync")
     root.geometry("460x620")
+    set_window_icon(root)
     app = App(root)
     root.mainloop()
 
