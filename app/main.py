@@ -7,12 +7,14 @@ import asyncio
 import websockets
 from urllib.request import urlopen
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 class App:
     def __init__(self, root):
         self.root = root
         self.base_url = "http://127.0.0.1:80"
-        self.auth_file = "auth_data.json"
-        self.avatar_file = "avatar.jpg"
+        self.auth_file = os.path.join(BASE_DIR, "auth_data.json")
+        self.avatar_file = os.path.join(BASE_DIR, "avatar.jpg")
         
         # Данные пользователя
         self.api_key = None
