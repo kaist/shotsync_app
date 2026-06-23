@@ -1,2 +1,0 @@
-# shotsync_app
-

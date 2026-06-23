@@ -1,0 +1,12 @@
+[project]
+name = "shotsync-app"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "customtkinter>=5.2.2",
+    "pillow>=12.2.0",
+    "requests>=2.34.2",
+    "websockets>=16.0",
+]

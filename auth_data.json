@@ -1,0 +1,63 @@
+{
+  "api_key": "gJv04AG8AbIOiHFcTWUZ6IOw_o3-MLDIT4WIlaBkPctJ6_rCbEbQhiBDUxXhfNc2",
+  "user_data": {
+    "id": 1,
+    "login": "zalomskij",
+    "name": "Игорь Заломский",
+    "display_name": "Игорь Заломский",
+    "email": "i@zalomskij.ru",
+    "avatar_url": "/media/users/f7d831f5505beeafe7d133d6910e9a8741cac583a7ab807d8a17b350f750f572.jpg",
+    "default_avatar": "user-avatars/avatar-09.jpg",
+    "tariff": {
+      "id": 2,
+      "name": "Базовый",
+      "slug": "Base",
+      "description": "",
+      "ai_enabled": true,
+      "max_cameras": 2,
+      "max_shootings": 3,
+      "max_stored_photos": 1500,
+      "photo_ttl_hours": 48,
+      "allow_raw_uploads": true,
+      "allow_video_uploads": true,
+      "subscription": {
+        "id": 1,
+        "starts_at": "2026-06-22T09:01:47+00:00",
+        "ends_at": "2126-05-29T09:01:47+00:00",
+        "paid_amount": "0.00",
+        "duration_id": null
+      },
+      "durations": [
+        {
+          "id": 1,
+          "name": "Месяц",
+          "months": 1,
+          "price": "300.00",
+          "discount_percent": "0.00",
+          "is_active": true
+        },
+        {
+          "id": 2,
+          "name": "3 месяца",
+          "months": 3,
+          "price": "800.00",
+          "discount_percent": "10.00",
+          "is_active": true
+        },
+        {
+          "id": 3,
+          "name": "Год",
+          "months": 12,
+          "price": "2800.00",
+          "discount_percent": "20.00",
+          "is_active": true
+        }
+      ]
+    },
+    "usage": {
+      "cameras_count": 1,
+      "shootings_count": 1,
+      "stored_photos_count": 47
+    }
+  }
+}
