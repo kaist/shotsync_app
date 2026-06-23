@@ -4,10 +4,13 @@ import json
 import os
 import io
 import re
+import sys
 import time
 import queue
+import shutil
 import threading
 import asyncio
+import subprocess
 import websockets
 from tkinter import filedialog
 from urllib.request import urlopen
@@ -18,6 +21,8 @@ NOTIFICATION_INTERVAL = 120  # сек: окно подавления повто�
 RETRY_INTERVAL = 30  # сек: период повторных попыток упавших загрузок
 THUMB_SIZE = 40  # px: размер миниатюры в списке
 PERSIST_FIELDS = ('id', 'name', 'camera', 'url', 'thumb_url', 'status', 'path', 'attempts')
+IS_MAC = sys.platform == 'darwin'
+IS_WINDOWS = sys.platform.startswith('win')
 
 class App:
     def __init__(self, root):
@@ -45,12 +50,18 @@ class App:
         
         # Прием файлов
         self.save_path = None
+        self.auto_save = True
         self.downloads = []
         self.downloads_lock = threading.Lock()
         self.download_ids = set()
         self.download_queue = queue.Queue()
         self.download_worker_started = False
         self.last_notification_ts = 0.0
+        
+        # UI: автосохранение / трей
+        self.auto_save_var = None
+        self.download_all_button = None
+        self.tray_icon = None
         
         # Очередь UI-обновлений (Tkinter не потокобезопасен)
         self.ui_queue = queue.Queue()
@@ -66,6 +77,8 @@ class App:
         self.ensure_download_worker()
         self.resume_pending_downloads()
         self.root.after(100, self.pump_ui)
+        self.setup_tray()
+        self.root.bind("<Unmap>", self.on_minimize)
         
         if self.is_logged_in():
             self.create_logged_in_ui()
@@ -109,11 +122,13 @@ class App:
                 saved = data.get('save_path')
                 if saved:
                     self.save_path = saved
+                if 'auto_save' in data:
+                    self.auto_save = bool(data.get('auto_save'))
             except Exception:
                 pass
     
     def save_settings(self):
-        data = {'save_path': self.save_path}
+        data = {'save_path': self.save_path, 'auto_save': self.auto_save}
         with open(self.settings_file, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     
@@ -286,7 +301,7 @@ class App:
             record = {k: raw.get(k) for k in PERSIST_FIELDS}
             record['attempts'] = record.get('attempts') or 0
             if record.get('status') != 'done':
-                record['status'] = 'queued'
+                record['status'] = 'pending'
             self.downloads.append(record)
             if record.get('id') is not None:
                 self.download_ids.add(record['id'])
@@ -301,13 +316,26 @@ class App:
             print(f"Не удалось сохранить очередь загрузок: {e}")
     
     def resume_pending_downloads(self):
-        """Возобновляем все недокачанные записи после старта"""
+        """При автосохранении возобновляем недокачанные записи после старта"""
+        if not self.auto_save:
+            return
         for record in list(self.downloads):
-            if record.get('status') != 'done':
-                self.download_queue.put(record)
+            self.start_download(record)
+    
+    def start_download(self, record):
+        """Ставим запись в очередь, если она ещё не в работе"""
+        if record.get('status') in ('queued', 'downloading', 'done'):
+            return
+        self.set_download_status(record, 'queued')
+        self.download_queue.put(record)
+    
+    def download_all(self):
+        """Скачать все незавершённые загрузки"""
+        for record in list(self.downloads):
+            self.start_download(record)
     
     def handle_photo_added(self, data):
-        """Новый файл в фотосессии: ставим в очередь загрузки"""
+        """Новый файл в фотосессии: добавляем в список (и в очередь, если включено автосохранение)"""
         photo = data.get('photo') or {}
         photo_id = photo.get('id')
         camera = (photo.get('source_label') or '').strip()
@@ -326,16 +354,17 @@ class App:
                 'camera': camera,
                 'url': url,
                 'thumb_url': thumb_url,
-                'status': 'queued',
+                'status': 'pending',
                 'path': None,
                 'attempts': 0,
             }
             self.downloads.append(record)
         
-        self.download_queue.put(record)
         self.enqueue_ui(lambda: self.add_download_row(record))
         self.save_downloads()
         self.maybe_notify(name, camera)
+        if self.auto_save:
+            self.start_download(record)
     
     def ensure_download_worker(self):
         if not self.download_worker_started:
@@ -355,13 +384,14 @@ class App:
                 self.download_queue.task_done()
     
     def retry_loop(self):
-        """Периодически возвращаем упавшие загрузки в очередь до успеха"""
+        """Периодически возвращаем упавшие загрузки в очередь до успеха (только при автосохранении)"""
         while True:
             time.sleep(RETRY_INTERVAL)
+            if not self.auto_save:
+                continue
             for record in list(self.downloads):
                 if record.get('status') == 'error':
-                    self.set_download_status(record, 'queued')
-                    self.download_queue.put(record)
+                    self.start_download(record)
     
     def process_download(self, record):
         name = record['name']
@@ -419,6 +449,8 @@ class App:
             self.enqueue_ui(lambda: self.apply_thumbnail(record))
         except Exception as e:
             print(f"Не удалось загрузить миниатюру {record.get('name')}: {e}")
+        finally:
+            record['thumb_fetching'] = False
     
     def apply_thumbnail(self, record):
         widget = record.get('thumb_widget')
@@ -458,18 +490,24 @@ class App:
         ).start()
     
     def show_notification(self, name, sender):
+        title = "Новый файл"
+        message = f"{name} — от {sender}"
         try:
-            from winotify import Notification
-            toast = Notification(
-                app_id="ShotSync",
-                title="Новый файл",
-                msg=f"{name} — от {sender}",
-            )
-            toast.show()
+            if IS_WINDOWS:
+                from winotify import Notification
+                Notification(app_id="ShotSync", title=title, msg=message).show()
+            elif IS_MAC:
+                script = f'display notification {json.dumps(message)} with title {json.dumps(title)}'
+                subprocess.run(["osascript", "-e", script], check=False)
+            elif shutil.which("notify-send"):
+                subprocess.run(["notify-send", title, message], check=False)
+            else:
+                print(f"{title}: {message}")
         except Exception as e:
             print(f"Не удалось показать уведомление: {e}")
     
     STATUS_DISPLAY = {
+        'pending': ('ожидает', 'gray'),
         'queued': ('в очереди', 'gray'),
         'downloading': ('загрузка', '#2196F3'),
         'done': ('готово', '#4CAF50'),
@@ -507,9 +545,35 @@ class App:
         status_label = ctk.CTkLabel(row, text=text, font=ctk.CTkFont(size=9), text_color=color)
         status_label.pack(side="right", padx=8)
         
+        download_button = ctk.CTkButton(
+            row, text="Скачать", width=64, height=24, font=ctk.CTkFont(size=10),
+            command=lambda r=record: self.start_download(r),
+        )
+        
         record['thumb_widget'] = thumb_label
         record['status_widget'] = status_label
+        record['download_button'] = download_button
         self.apply_thumbnail(record)
+        self.update_download_button(record)
+        self.ensure_thumbnail(record)
+    
+    def ensure_thumbnail(self, record):
+        """Подгружаем превью в фоне, чтобы оно было видно даже до скачивания файла"""
+        if not record.get('thumb_url') or record.get('thumb_image') is not None or record.get('thumb_fetching'):
+            return
+        record['thumb_fetching'] = True
+        threading.Thread(target=self.fetch_thumbnail, args=(record,), daemon=True).start()
+    
+    def update_download_button(self, record):
+        """Кнопка «Скачать» видна, когда автосохранение выключено и файл ещё не скачан"""
+        button = record.get('download_button')
+        if button is None or not button.winfo_exists():
+            return
+        show = (not self.auto_save) and record.get('status') in ('pending', 'error')
+        if show and not button.winfo_ismapped():
+            button.pack(side="right", padx=(0, 4))
+        elif not show and button.winfo_ismapped():
+            button.pack_forget()
     
     def set_download_status(self, record, status):
         record['status'] = status
@@ -519,9 +583,88 @@ class App:
             status_widget = record.get('status_widget')
             if status_widget is not None and status_widget.winfo_exists():
                 status_widget.configure(text=text, text_color=color)
+            self.update_download_button(record)
         
         self.enqueue_ui(update)
         self.save_downloads()
+    
+    def toggle_auto_save(self):
+        if self.auto_save_var is not None:
+            self.auto_save = bool(self.auto_save_var.get())
+        self.save_settings()
+        self.update_download_all_button()
+        for record in list(self.downloads):
+            self.update_download_button(record)
+        if self.auto_save:
+            for record in list(self.downloads):
+                self.start_download(record)
+    
+    def update_download_all_button(self):
+        button = self.download_all_button
+        if button is None or not button.winfo_exists():
+            return
+        if not self.auto_save and not button.winfo_ismapped():
+            button.pack(side="right")
+        elif self.auto_save and button.winfo_ismapped():
+            button.pack_forget()
+    
+    def tray_image(self):
+        from PIL import Image, ImageDraw
+        if os.path.exists(self.avatar_file):
+            try:
+                return Image.open(self.avatar_file).convert('RGB').resize((64, 64))
+            except Exception:
+                pass
+        image = Image.new('RGB', (64, 64), '#1f6aa5')
+        ImageDraw.Draw(image).text((24, 20), "S", fill='white')
+        return image
+    
+    def setup_tray(self):
+        """Иконка в системном трее (Windows) / меню-баре (macOS)"""
+        try:
+            import pystray
+            menu = pystray.Menu(
+                pystray.MenuItem("Открыть", self.on_tray_open, default=True),
+                pystray.MenuItem("Выход", self.on_tray_quit),
+            )
+            self.tray_icon = pystray.Icon("ShotSync", self.tray_image(), "ShotSync", menu)
+            try:
+                self.tray_icon.run_detached()
+            except NotImplementedError:
+                threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        except Exception as e:
+            print(f"Системный трей недоступен: {e}")
+            self.tray_icon = None
+    
+    def on_minimize(self, event):
+        """При сворачивании прячем окно в трей"""
+        if event.widget is not self.root or self.tray_icon is None:
+            return
+        try:
+            if self.root.state() == 'iconic':
+                self.root.after(10, self.root.withdraw)
+        except Exception:
+            pass
+    
+    def on_tray_open(self, icon=None, item=None):
+        self.root.after(0, self.restore_window)
+    
+    def restore_window(self):
+        self.root.deiconify()
+        try:
+            self.root.state('normal')
+        except Exception:
+            pass
+        self.root.lift()
+        self.root.focus_force()
+    
+    def on_tray_quit(self, icon=None, item=None):
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+        self.root.after(0, self.root.destroy)
     
     def disconnect_websocket(self):
         """Закрытие вебсокета"""
@@ -745,14 +888,38 @@ class App:
         )
         choose_button.pack(side="right", padx=(8, 0))
         
+        self.auto_save_var = ctk.BooleanVar(value=self.auto_save)
+        auto_save_checkbox = ctk.CTkCheckBox(
+            settings_frame,
+            text="Автосохранение",
+            variable=self.auto_save_var,
+            command=self.toggle_auto_save,
+            font=ctk.CTkFont(size=12),
+            checkbox_width=18,
+            checkbox_height=18,
+        )
+        auto_save_checkbox.pack(anchor="w", padx=12, pady=(0, 12))
+        
         # Очередь загрузок
+        downloads_header = ctk.CTkFrame(content_frame, fg_color="transparent")
+        downloads_header.pack(fill="x", pady=(0, 6))
+        
         downloads_title = ctk.CTkLabel(
-            content_frame,
+            downloads_header,
             text="Загрузки",
             font=ctk.CTkFont(size=12, weight="bold"),
             anchor="w",
         )
-        downloads_title.pack(fill="x", pady=(0, 6))
+        downloads_title.pack(side="left")
+        
+        self.download_all_button = ctk.CTkButton(
+            downloads_header,
+            text="Скачать все",
+            command=self.download_all,
+            width=100,
+            height=26,
+            font=ctk.CTkFont(size=11),
+        )
         
         self.downloads_frame = ctk.CTkScrollableFrame(content_frame, corner_radius=10)
         self.downloads_frame.pack(fill="both", expand=True)
@@ -760,6 +927,7 @@ class App:
         # Восстанавливаем уже известные загрузки
         for record in self.downloads:
             self.add_download_row(record)
+        self.update_download_all_button()
     
     def on_logout(self):
         # Отключаем вебсокет
