@@ -2,6 +2,7 @@ import customtkinter as ctk
 import requests
 import json
 import os
+import io
 import re
 import time
 import queue
@@ -14,6 +15,9 @@ from urllib.request import urlopen
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app")
 
 NOTIFICATION_INTERVAL = 120  # сек: окно подавления повторных уведомлений
+RETRY_INTERVAL = 30  # сек: период повторных попыток упавших загрузок
+THUMB_SIZE = 40  # px: размер миниатюры в списке
+PERSIST_FIELDS = ('id', 'name', 'camera', 'url', 'thumb_url', 'status', 'path', 'attempts')
 
 class App:
     def __init__(self, root):
@@ -22,6 +26,7 @@ class App:
         self.auth_file = os.path.join(DATA_DIR, "auth_data.json")
         self.avatar_file = os.path.join(DATA_DIR, "avatar.jpg")
         self.settings_file = os.path.join(DATA_DIR, "settings.json")
+        self.downloads_file = os.path.join(DATA_DIR, "downloads.json")
         
         # Данные пользователя
         self.api_key = None
@@ -41,6 +46,8 @@ class App:
         # Прием файлов
         self.save_path = None
         self.downloads = []
+        self.downloads_lock = threading.Lock()
+        self.download_ids = set()
         self.download_queue = queue.Queue()
         self.download_worker_started = False
         self.last_notification_ts = 0.0
@@ -55,7 +62,9 @@ class App:
         # Проверяем сохраненные данные
         self.load_auth_data()
         self.load_settings()
+        self.load_downloads()
         self.ensure_download_worker()
+        self.resume_pending_downloads()
         self.root.after(100, self.pump_ui)
         
         if self.is_logged_in():
@@ -263,41 +272,108 @@ class App:
         finally:
             self.root.after(100, self.pump_ui)
     
+    def load_downloads(self):
+        """Загружаем сохраненную очередь, чтобы пережить перезапуск"""
+        if not os.path.exists(self.downloads_file):
+            return
+        try:
+            with open(self.downloads_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception as e:
+            print(f"Не удалось прочитать очередь загрузок: {e}")
+            return
+        for raw in data:
+            record = {k: raw.get(k) for k in PERSIST_FIELDS}
+            record['attempts'] = record.get('attempts') or 0
+            if record.get('status') != 'done':
+                record['status'] = 'queued'
+            self.downloads.append(record)
+            if record.get('id') is not None:
+                self.download_ids.add(record['id'])
+    
+    def save_downloads(self):
+        with self.downloads_lock:
+            data = [{k: r.get(k) for k in PERSIST_FIELDS} for r in self.downloads]
+        try:
+            with open(self.downloads_file, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"Не удалось сохранить очередь загрузок: {e}")
+    
+    def resume_pending_downloads(self):
+        """Возобновляем все недокачанные записи после старта"""
+        for record in list(self.downloads):
+            if record.get('status') != 'done':
+                self.download_queue.put(record)
+    
     def handle_photo_added(self, data):
         """Новый файл в фотосессии: ставим в очередь загрузки"""
         photo = data.get('photo') or {}
+        photo_id = photo.get('id')
         camera = (photo.get('source_label') or '').strip()
-        name = photo.get('name') or f"file_{photo.get('id')}"
-        record = {'name': name, 'camera': camera, 'status': 'queued', 'path': None}
-        self.downloads.append(record)
-        self.download_queue.put({'photo': photo, 'record': record})
+        name = photo.get('name') or f"file_{photo_id}"
+        url = photo.get('url') or photo.get('video_url') or photo.get('thumb_url')
+        thumb_url = photo.get('mini_url') or photo.get('thumb_url')
+        
+        with self.downloads_lock:
+            if photo_id is not None and photo_id in self.download_ids:
+                return
+            if photo_id is not None:
+                self.download_ids.add(photo_id)
+            record = {
+                'id': photo_id,
+                'name': name,
+                'camera': camera,
+                'url': url,
+                'thumb_url': thumb_url,
+                'status': 'queued',
+                'path': None,
+                'attempts': 0,
+            }
+            self.downloads.append(record)
+        
+        self.download_queue.put(record)
         self.enqueue_ui(lambda: self.add_download_row(record))
+        self.save_downloads()
         self.maybe_notify(name, camera)
     
     def ensure_download_worker(self):
         if not self.download_worker_started:
             self.download_worker_started = True
             threading.Thread(target=self.download_worker, daemon=True).start()
+            threading.Thread(target=self.retry_loop, daemon=True).start()
     
     def download_worker(self):
         while True:
-            item = self.download_queue.get()
+            record = self.download_queue.get()
             try:
-                if item is not None:
-                    self.process_download(item)
+                if record is not None:
+                    self.process_download(record)
             except Exception as e:
                 print(f"Сбой обработчика загрузок: {e}")
             finally:
                 self.download_queue.task_done()
     
-    def process_download(self, item):
-        photo = item['photo']
-        record = item['record']
+    def retry_loop(self):
+        """Периодически возвращаем упавшие загрузки в очередь до успеха"""
+        while True:
+            time.sleep(RETRY_INTERVAL)
+            for record in list(self.downloads):
+                if record.get('status') == 'error':
+                    self.set_download_status(record, 'queued')
+                    self.download_queue.put(record)
+    
+    def process_download(self, record):
         name = record['name']
         camera = record['camera']
-        url = photo.get('url') or photo.get('video_url') or photo.get('thumb_url')
+        url = record.get('url')
         
         self.set_download_status(record, 'downloading')
+        self.fetch_thumbnail(record)
+        
+        if record.get('path') and os.path.exists(record['path']):
+            self.set_download_status(record, 'done')
+            return
         if not url:
             print(f"Нет URL для файла {name}")
             self.set_download_status(record, 'error')
@@ -322,8 +398,36 @@ class App:
             self.set_download_status(record, 'done')
             print(f"Файл сохранен: {target_path}")
         except Exception as e:
+            record['attempts'] = record.get('attempts', 0) + 1
             self.set_download_status(record, 'error')
-            print(f"Ошибка загрузки файла {name}: {e}")
+            print(f"Ошибка загрузки файла {name} (попытка {record['attempts']}): {e}")
+    
+    def fetch_thumbnail(self, record):
+        """Скачиваем миниатюру для отображения в списке"""
+        url = record.get('thumb_url')
+        if not url or record.get('thumb_image') is not None:
+            return
+        if url.startswith('/'):
+            url = self.base_url + url
+        try:
+            from PIL import Image
+            response = requests.get(url, timeout=20)
+            response.raise_for_status()
+            image = Image.open(io.BytesIO(response.content)).convert('RGB')
+            image = image.resize((THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
+            record['thumb_image'] = image
+            self.enqueue_ui(lambda: self.apply_thumbnail(record))
+        except Exception as e:
+            print(f"Не удалось загрузить миниатюру {record.get('name')}: {e}")
+    
+    def apply_thumbnail(self, record):
+        widget = record.get('thumb_widget')
+        image = record.get('thumb_image')
+        if widget is None or not widget.winfo_exists() or image is None:
+            return
+        ctk_image = ctk.CTkImage(image, size=(THUMB_SIZE, THUMB_SIZE))
+        record['thumb_ctk'] = ctk_image
+        widget.configure(image=ctk_image, text="")
     
     @staticmethod
     def sanitize_name(value):
@@ -366,57 +470,58 @@ class App:
             print(f"Не удалось показать уведомление: {e}")
     
     STATUS_DISPLAY = {
-        'queued': ('в очереди', 'gray', '●'),
-        'downloading': ('загрузка', '#2196F3', '▼'),
-        'done': ('готово', '#4CAF50', '✓'),
-        'error': ('ошибка', '#F44336', '✕'),
+        'queued': ('в очереди', 'gray'),
+        'downloading': ('загрузка', '#2196F3'),
+        'done': ('готово', '#4CAF50'),
+        'error': ('ошибка', '#F44336'),
     }
     
     def add_download_row(self, record):
         if self.downloads_frame is None or not self.downloads_frame.winfo_exists():
             return
-        text, color, icon = self.STATUS_DISPLAY.get(record['status'], self.STATUS_DISPLAY['queued'])
+        text, color = self.STATUS_DISPLAY.get(record['status'], self.STATUS_DISPLAY['queued'])
         
-        row = ctk.CTkFrame(self.downloads_frame, corner_radius=6)
-        row.pack(fill="x", padx=5, pady=3)
+        row = ctk.CTkFrame(self.downloads_frame, corner_radius=4)
+        row.pack(fill="x", padx=3, pady=1)
         
-        icon_label = ctk.CTkLabel(row, text=icon, width=24, font=ctk.CTkFont(size=14), text_color=color)
-        icon_label.pack(side="left", padx=(8, 4), pady=6)
+        thumb_label = ctk.CTkLabel(
+            row, text="", width=THUMB_SIZE, height=THUMB_SIZE, fg_color="#2b2b2b", corner_radius=3
+        )
+        thumb_label.pack(side="left", padx=(4, 6), pady=3)
         
         info = ctk.CTkFrame(row, fg_color="transparent")
         info.pack(side="left", fill="x", expand=True)
         
-        name_label = ctk.CTkLabel(info, text=record['name'], font=ctk.CTkFont(size=12, weight="bold"), anchor="w")
+        name_label = ctk.CTkLabel(info, text=record['name'], font=ctk.CTkFont(size=11, weight="bold"), anchor="w")
         name_label.pack(fill="x")
         
         sub_label = ctk.CTkLabel(
             info,
             text=record['camera'] or "Без камеры",
-            font=ctk.CTkFont(size=10),
+            font=ctk.CTkFont(size=9),
             text_color="gray",
             anchor="w",
         )
         sub_label.pack(fill="x")
         
-        status_label = ctk.CTkLabel(row, text=text, font=ctk.CTkFont(size=10), text_color=color)
-        status_label.pack(side="right", padx=10)
+        status_label = ctk.CTkLabel(row, text=text, font=ctk.CTkFont(size=9), text_color=color)
+        status_label.pack(side="right", padx=8)
         
-        record['icon_widget'] = icon_label
+        record['thumb_widget'] = thumb_label
         record['status_widget'] = status_label
+        self.apply_thumbnail(record)
     
     def set_download_status(self, record, status):
         record['status'] = status
         
         def update():
-            text, color, icon = self.STATUS_DISPLAY.get(status, self.STATUS_DISPLAY['queued'])
+            text, color = self.STATUS_DISPLAY.get(status, self.STATUS_DISPLAY['queued'])
             status_widget = record.get('status_widget')
-            icon_widget = record.get('icon_widget')
             if status_widget is not None and status_widget.winfo_exists():
                 status_widget.configure(text=text, text_color=color)
-            if icon_widget is not None and icon_widget.winfo_exists():
-                icon_widget.configure(text=icon, text_color=color)
         
         self.enqueue_ui(update)
+        self.save_downloads()
     
     def disconnect_websocket(self):
         """Закрытие вебсокета"""
