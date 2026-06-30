@@ -410,8 +410,10 @@ class App:
                 'attempts': 0,
             }
             self.downloads.append(record)
+            self._clip_downloads()
         
         self.enqueue_ui(lambda: self.add_download_row(record))
+        self.enqueue_ui(self._scroll_downloads_to_bottom)
         self.save_downloads()
         self.maybe_notify(name, camera)
         if self.auto_save:
@@ -495,6 +497,12 @@ class App:
             response = requests.get(url, timeout=20)
             response.raise_for_status()
             image = Image.open(io.BytesIO(response.content)).convert('RGB')
+            # Crop to center square preserving aspect ratio
+            w, h = image.size
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            image = image.crop((left, top, left + side, top + side))
             image = image.resize((THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
             record['thumb_image'] = image
             self.enqueue_ui(lambda: self.apply_thumbnail(record))
@@ -614,6 +622,40 @@ class App:
         'error': ('ошибка', '#F44336'),
     }
     
+    MAX_VISIBLE_DOWNLOADS = 50
+
+    def _clip_downloads(self):
+        """Keep only the last MAX_VISIBLE_DOWNLOADS items in memory and UI"""
+        overflow = len(self.downloads) - self.MAX_VISIBLE_DOWNLOADS
+        if overflow <= 0:
+            return
+        removed = self.downloads[:overflow]
+        del self.downloads[:overflow]
+        for r in removed:
+            rid = r.get('id')
+            if rid is not None:
+                self.download_ids.discard(rid)
+            self.enqueue_ui(lambda rec=r: self._destroy_row_widgets(rec))
+
+    @staticmethod
+    def _destroy_row_widgets(record):
+        for key in ('thumb_widget', 'status_widget', 'download_button'):
+            w = record.get(key)
+            if w is not None:
+                try:
+                    parent = w.master
+                    if parent is not None and parent.winfo_exists():
+                        parent.destroy()
+                        break
+                except Exception:
+                    pass
+
+    def _scroll_downloads_to_bottom(self):
+        """Scroll the downloads list to the bottom"""
+        if self.downloads_frame is None or not self.downloads_frame.winfo_exists():
+            return
+        self.downloads_frame._parent_canvas.yview_moveto(1.0)
+
     def add_download_row(self, record):
         if self.downloads_frame is None or not self.downloads_frame.winfo_exists():
             return
