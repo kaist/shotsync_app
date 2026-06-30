@@ -565,7 +565,7 @@ class App:
         filename = f"{name}.ogg"
         candidates = [
             resource_path(os.path.join("sounds", filename)),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds", filename),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "app", "sounds", filename),
         ]
         for path in candidates:
             if os.path.exists(path):
