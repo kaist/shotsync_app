@@ -57,6 +57,15 @@ THUMB_SIZE = 40  # px: размер миниатюры в списке
 PERSIST_FIELDS = ('id', 'name', 'camera', 'url', 'thumb_url', 'status', 'path', 'attempts')
 IS_MAC = sys.platform == 'darwin'
 IS_WINDOWS = sys.platform.startswith('win')
+SOUND_CHOICES = [
+    ('', 'Тишина'),
+    ('notification', 'Уведомление'),
+    ('gentle', 'Мягкий'),
+    ('notice', 'Сигнал'),
+    ('chime', 'Перезвон'),
+    ('message', 'Сообщение'),
+    ('icq', 'ICQ'),
+]
 
 class App:
     def __init__(self, root):
@@ -150,6 +159,7 @@ class App:
     
     def load_settings(self):
         self.save_path = self.default_save_path()
+        self.notification_sound = ''
         if os.path.exists(self.settings_file):
             try:
                 with open(self.settings_file, 'r', encoding='utf-8') as f:
@@ -159,11 +169,17 @@ class App:
                     self.save_path = saved
                 if 'auto_save' in data:
                     self.auto_save = bool(data.get('auto_save'))
+                if 'notification_sound' in data:
+                    self.notification_sound = data.get('notification_sound', '')
             except Exception:
                 pass
     
     def save_settings(self):
-        data = {'save_path': self.save_path, 'auto_save': self.auto_save}
+        data = {
+            'save_path': self.save_path,
+            'auto_save': self.auto_save,
+            'notification_sound': self.notification_sound,
+        }
         with open(self.settings_file, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     
@@ -515,6 +531,7 @@ class App:
     
     def maybe_notify(self, name, camera):
         """Системное уведомление с подавлением частых повторов"""
+        self.play_notification_sound()
         now = time.monotonic()
         if now - self.last_notification_ts < NOTIFICATION_INTERVAL:
             return
@@ -523,6 +540,54 @@ class App:
         threading.Thread(
             target=self.show_notification, args=(name, sender), daemon=True
         ).start()
+    
+    def play_notification_sound(self):
+        """Воспроизводим выбранный звук уведомления"""
+        sound_name = self.notification_sound
+        if not sound_name:
+            return
+        sound_file = self.find_sound_file(sound_name)
+        if not sound_file:
+            return
+        threading.Thread(target=self._play_sound, args=(sound_file,), daemon=True).start()
+    
+    @staticmethod
+    def find_sound_file(name):
+        """Ищем файл звука рядом с исполняемым файлом или в исходниках"""
+        filename = f"{name}.ogg"
+        candidates = [
+            resource_path(os.path.join("sounds", filename)),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds", filename),
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+        return None
+    
+    @staticmethod
+    def _play_sound(path):
+        """Кроссплатформенное воспроизведение OGG-файла"""
+        try:
+            if IS_WINDOWS:
+                # Windows: use PowerShell + MediaPlayer
+                ps_cmd = (
+                    f'Add-Type -AssemblyName PresentationCore;'
+                    f'$p=New-Object System.Windows.Media.MediaPlayer;'
+                    f'$p.Open([Uri]::new("{path}"));'
+                    f'$p.Play();Start-Sleep -Milliseconds 3000'
+                )
+                subprocess.run(["powershell", "-Command", ps_cmd], check=False,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            elif IS_MAC:
+                subprocess.run(["afplay", path], check=False)
+            else:
+                # Linux: try paplay (PulseAudio), then aplay, then ffplay
+                for cmd in (["paplay", path], ["ogg123", path], ["ffplay", "-nodisp", "-autoexit", path]):
+                    if shutil.which(cmd[0]):
+                        subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        break
+        except Exception as e:
+            print(f"Ошибка воспроизведения звука: {e}")
     
     def show_notification(self, name, sender):
         title = "Новый файл"
@@ -633,6 +698,13 @@ class App:
         if self.auto_save:
             for record in list(self.downloads):
                 self.start_download(record)
+    
+    def on_sound_changed(self, label):
+        """Обработчик выбора звука из выпадающего списка"""
+        label_to_value = {lbl: val for val, lbl in SOUND_CHOICES}
+        self.notification_sound = label_to_value.get(label, '')
+        self.save_settings()
+        self.play_notification_sound()
     
     def update_download_all_button(self):
         button = self.download_all_button
@@ -947,6 +1019,30 @@ class App:
             checkbox_height=18,
         )
         auto_save_checkbox.pack(anchor="w", padx=12, pady=(0, 12))
+        
+        # Настройки: звук уведомления
+        sound_title = ctk.CTkLabel(
+            settings_frame,
+            text="Звук уведомления",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
+        )
+        sound_title.pack(fill="x", padx=12, pady=(4, 4))
+        
+        sound_labels = [label for _, label in SOUND_CHOICES]
+        sound_values = [val for val, _ in SOUND_CHOICES]
+        current_label = dict(SOUND_CHOICES).get(self.notification_sound, 'Тишина')
+        self.sound_var = ctk.StringVar(value=current_label)
+        sound_dropdown = ctk.CTkOptionMenu(
+            settings_frame,
+            variable=self.sound_var,
+            values=sound_labels,
+            command=self.on_sound_changed,
+            font=ctk.CTkFont(size=12),
+            width=200,
+            height=30,
+        )
+        sound_dropdown.pack(anchor="w", padx=12, pady=(0, 12))
         
         # Очередь загрузок
         downloads_header = ctk.CTkFrame(content_frame, fg_color="transparent")
