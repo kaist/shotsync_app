@@ -20,7 +20,7 @@ with open(marker, "w", encoding="utf-8") as f:
 datas = collect_data_files("customtkinter")
 datas += [(marker, "."), (os.path.join(ICONS, "icon.png"), ".")]
 # Bundle notification sounds
-SOUNDS_DIR = os.path.join(REPO_ROOT, "sounds")
+SOUNDS_DIR = os.path.join(REPO_ROOT, "app", "sounds")
 if os.path.isdir(SOUNDS_DIR):
     datas += [(SOUNDS_DIR, "sounds")]
 if sys.platform.startswith("win"):
