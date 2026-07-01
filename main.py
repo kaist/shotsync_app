@@ -70,7 +70,7 @@ SOUND_CHOICES = [
 class App:
     def __init__(self, root):
         self.root = root
-        self.base_url = "http://127.0.0.1:80"
+        self.base_url = "https://shotsync.ru"
         self.auth_file = os.path.join(DATA_DIR, "auth_data.json")
         self.avatar_file = os.path.join(DATA_DIR, "avatar.jpg")
         self.settings_file = os.path.join(DATA_DIR, "settings.json")
