@@ -109,19 +109,24 @@ jobs:
           SHOTSYNC_BUILD_MODE: installer
         run: uv run pyinstaller --noconfirm --distpath dist_installer --workpath build_installer packaging/shotsync.spec
 
-      - name: Package .app bundles
+      - name: Package portable .app (zip)
         shell: bash
         run: |
           mkdir -p output
           V="${{ steps.ver.outputs.value }}"
           ditto -c -k --sequesterRsrc --keepParent "dist_portable/ShotSync.app" "output/ShotSync-${V}-portable-macos.zip"
-          ditto -c -k --sequesterRsrc --keepParent "dist_installer/ShotSync.app" "output/ShotSync-${V}-installer-macos.zip"
+
+      - name: Build installer (.dmg)
+        shell: bash
+        run: bash packaging/make_dmg.sh "${{ steps.ver.outputs.value }}"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
           name: shotsync-macos
-          path: output/ShotSync-*-macos.zip
+          path: |
+            output/ShotSync-*-portable-macos.zip
+            output/ShotSync-*-installer-macos.dmg
 
   release:
     needs: [windows, macos]
