@@ -53,6 +53,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 NOTIFICATION_INTERVAL = 120  # сек: окно подавления повторных уведомлений
 RETRY_INTERVAL = 30  # сек: период повторных попыток упавших загрузок
+DOWNLOAD_WORKERS = 4  # количество параллельных потоков загрузки
 THUMB_SIZE = 40  # px: размер миниатюры в списке
 PERSIST_FIELDS = ('id', 'name', 'camera', 'url', 'thumb_url', 'status', 'path', 'attempts')
 IS_MAC = sys.platform == 'darwin'
@@ -84,6 +85,7 @@ class App:
         self.ws_connected = False
         self.ws_loop = None
         self.ws_thread = None
+        self.ws_should_run = True
         
         # UI элементы для обновления
         self.status_indicator = None
@@ -125,6 +127,7 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         
         if self.is_logged_in():
+            self.ensure_downloads_owner(self.user_data.get('id'))
             self.create_logged_in_ui()
             # Фоновое обновление данных профиля
             threading.Thread(target=self.refresh_user_data, daemon=True).start()
@@ -160,6 +163,7 @@ class App:
     def load_settings(self):
         self.save_path = self.default_save_path()
         self.notification_sound = ''
+        self.downloads_owner_id = None
         if os.path.exists(self.settings_file):
             try:
                 with open(self.settings_file, 'r', encoding='utf-8') as f:
@@ -171,6 +175,7 @@ class App:
                     self.auto_save = bool(data.get('auto_save'))
                 if 'notification_sound' in data:
                     self.notification_sound = data.get('notification_sound', '')
+                self.downloads_owner_id = data.get('downloads_owner_id')
             except Exception:
                 pass
     
@@ -179,6 +184,7 @@ class App:
             'save_path': self.save_path,
             'auto_save': self.auto_save,
             'notification_sound': self.notification_sound,
+            'downloads_owner_id': self.downloads_owner_id,
         }
         with open(self.settings_file, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -266,6 +272,7 @@ class App:
     
     def connect_websocket(self):
         """Подключение к вебсокету в отдельном потоке"""
+        self.ws_should_run = True
         self.ws_thread = threading.Thread(target=self.run_websocket_loop, daemon=True)
         self.ws_thread.start()
     
@@ -276,30 +283,34 @@ class App:
         self.ws_loop.run_until_complete(self.websocket_handler())
     
     async def websocket_handler(self):
-        """Асинхронный обработчик вебсокета"""
-        ws_url = f"wss://shotsync.ru/ws/app/?api_key={self.api_key}"
-        print(f"Подключение к вебсокету: {ws_url}")
-        
-        try:
-            async with websockets.connect(ws_url) as websocket:
-                self.ws_connected = True
-                print("Вебсокет подключен")
-                # Обновляем индикатор в главном потоке
-                self.root.after(0, self.update_status_indicator)
-                
-                # Отправляем ping для проверки соединения
-                await websocket.send(json.dumps({"type": "ping"}))
-                
-                async for message in websocket:
-                    data = json.loads(message)
-                    print(f"Получено сообщение от вебсокета: {data}")
-                    self.on_ws_message(data)
-                    
-        except Exception as e:
-            print(f"Ошибка вебсокета: {e}")
+        """Асинхронный обработчик вебсокета с авто-реконнектом"""
+        backoff = 3
+        max_backoff = 30
+        while self.ws_should_run:
+            ws_url = f"wss://shotsync.ru/ws/app/?api_key={self.api_key}"
+            print(f"Подключение к вебсокету: {ws_url}")
+            try:
+                async with websockets.connect(ws_url) as websocket:
+                    self.ws_connected = True
+                    backoff = 3
+                    print("Вебсокет подключен")
+                    self.root.after(0, self.update_status_indicator)
+                    await websocket.send(json.dumps({"type": "ping"}))
+                    async for message in websocket:
+                        if not self.ws_should_run:
+                            return
+                        data = json.loads(message)
+                        print(f"Получено сообщение от вебсокета: {data}")
+                        self.on_ws_message(data)
+            except Exception as e:
+                print(f"Ошибка вебсокета: {e}")
             self.ws_connected = False
-            # Обновляем индикатор в главном потоке
             self.root.after(0, self.update_status_indicator)
+            if not self.ws_should_run:
+                return
+            print(f"Реконнект через {backoff}с...")
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, max_backoff)
     
     def on_ws_message(self, data):
         """Обработка сообщений от вебсокета"""
@@ -375,10 +386,21 @@ class App:
     
     def start_download(self, record):
         """Ставим запись в очередь, если она ещё не в работе"""
-        if record.get('status') in ('queued', 'downloading', 'done'):
-            return
-        self.set_download_status(record, 'queued')
+        with self.downloads_lock:
+            if record.get('status') in ('queued', 'downloading', 'done'):
+                return
+            record['status'] = 'queued'
+        self.enqueue_ui(lambda: self._refresh_status_widget(record))
         self.download_queue.put(record)
+        self.save_downloads()
+
+    def _refresh_status_widget(self, record):
+        """Обновить виджет статуса записи"""
+        text, color = self.STATUS_DISPLAY.get(record.get('status', 'queued'), self.STATUS_DISPLAY['queued'])
+        status_widget = record.get('status_widget')
+        if status_widget is not None and status_widget.winfo_exists():
+            status_widget.configure(text=text, text_color=color)
+        self.update_download_button(record)
     
     def download_all(self):
         """Скачать все незавершённые загрузки"""
@@ -419,10 +441,41 @@ class App:
         if self.auto_save:
             self.start_download(record)
     
+    def ensure_downloads_owner(self, user_id):
+        """Очищаем загрузки, если вошёл другой пользователь"""
+        if self.downloads_owner_id is not None and user_id is not None and self.downloads_owner_id != user_id:
+            self.clear_all_downloads()
+        self.downloads_owner_id = user_id
+        self.save_settings()
+
+    def clear_all_downloads(self):
+        """Полная очистка списка загрузок"""
+        with self.downloads_lock:
+            removed = list(self.downloads)
+            self.downloads.clear()
+            self.download_ids.clear()
+        for r in removed:
+            self.enqueue_ui(lambda rec=r: self._destroy_row_widgets(rec))
+        self.save_downloads()
+
+    def remove_download(self, record):
+        """Удалить одну запись из списка загрузок (UI + память + файл)"""
+        with self.downloads_lock:
+            try:
+                self.downloads.remove(record)
+            except ValueError:
+                pass
+            rid = record.get('id')
+            if rid is not None:
+                self.download_ids.discard(rid)
+        self.enqueue_ui(lambda: self._destroy_row_widgets(record))
+        self.save_downloads()
+
     def ensure_download_worker(self):
         if not self.download_worker_started:
             self.download_worker_started = True
-            threading.Thread(target=self.download_worker, daemon=True).start()
+            for _ in range(DOWNLOAD_WORKERS):
+                threading.Thread(target=self.download_worker, daemon=True).start()
             threading.Thread(target=self.retry_loop, daemon=True).start()
     
     def download_worker(self):
@@ -495,6 +548,9 @@ class App:
         try:
             from PIL import Image
             response = requests.get(url, timeout=20)
+            if response.status_code == 404:
+                self.remove_download(record)
+                return
             response.raise_for_status()
             image = Image.open(io.BytesIO(response.content)).convert('RGB')
             # Crop to center square preserving aspect ratio
@@ -600,15 +656,23 @@ class App:
     def show_notification(self, name, sender):
         title = "Новый файл"
         message = f"{name} — от {sender}"
+        icon_path = find_icon("png") or find_icon("ico")
         try:
             if IS_WINDOWS:
                 from winotify import Notification
-                Notification(app_id="ShotSync", title=title, msg=message).show()
+                kwargs = {"app_id": "ShotSync", "title": title, "msg": message}
+                if icon_path:
+                    kwargs["icon"] = os.path.abspath(icon_path)
+                Notification(**kwargs).show()
             elif IS_MAC:
                 script = f'display notification {json.dumps(message)} with title {json.dumps(title)}'
                 subprocess.run(["osascript", "-e", script], check=False)
             elif shutil.which("notify-send"):
-                subprocess.run(["notify-send", title, message], check=False)
+                cmd = ["notify-send"]
+                if icon_path:
+                    cmd += ["-i", icon_path]
+                cmd += [title, message]
+                subprocess.run(cmd, check=False)
             else:
                 print(f"{title}: {message}")
         except Exception as e:
@@ -759,11 +823,6 @@ class App:
     
     def tray_image(self):
         from PIL import Image, ImageDraw
-        if os.path.exists(self.avatar_file):
-            try:
-                return Image.open(self.avatar_file).convert('RGB').resize((64, 64))
-            except Exception:
-                pass
         icon_png = find_icon("png")
         if icon_png:
             try:
@@ -830,6 +889,7 @@ class App:
     
     def disconnect_websocket(self):
         """Закрытие вебсокета"""
+        self.ws_should_run = False
         self.ws_connected = False
         self.update_status_indicator()
         if self.ws_loop:
@@ -1050,9 +1110,13 @@ class App:
         )
         choose_button.pack(side="right", padx=(8, 0))
         
+        # Автосохранение + звук в одном ряду
+        options_row = ctk.CTkFrame(settings_frame, fg_color="transparent")
+        options_row.pack(fill="x", padx=12, pady=(0, 12))
+        
         self.auto_save_var = ctk.BooleanVar(value=self.auto_save)
         auto_save_checkbox = ctk.CTkCheckBox(
-            settings_frame,
+            options_row,
             text="Автосохранение",
             variable=self.auto_save_var,
             command=self.toggle_auto_save,
@@ -1060,31 +1124,31 @@ class App:
             checkbox_width=18,
             checkbox_height=18,
         )
-        auto_save_checkbox.pack(anchor="w", padx=12, pady=(0, 12))
+        auto_save_checkbox.pack(side="left")
         
-        # Настройки: звук уведомления
-        sound_title = ctk.CTkLabel(
-            settings_frame,
-            text="Звук уведомления",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            anchor="w",
+        sound_frame = ctk.CTkFrame(options_row, fg_color="transparent")
+        sound_frame.pack(side="right")
+        
+        sound_label = ctk.CTkLabel(
+            sound_frame,
+            text="Звук:",
+            font=ctk.CTkFont(size=11),
         )
-        sound_title.pack(fill="x", padx=12, pady=(4, 4))
+        sound_label.pack(side="left", padx=(0, 6))
         
         sound_labels = [label for _, label in SOUND_CHOICES]
-        sound_values = [val for val, _ in SOUND_CHOICES]
         current_label = dict(SOUND_CHOICES).get(self.notification_sound, 'Тишина')
         self.sound_var = ctk.StringVar(value=current_label)
         sound_dropdown = ctk.CTkOptionMenu(
-            settings_frame,
+            sound_frame,
             variable=self.sound_var,
             values=sound_labels,
             command=self.on_sound_changed,
-            font=ctk.CTkFont(size=12),
-            width=200,
-            height=30,
+            font=ctk.CTkFont(size=11),
+            width=150,
+            height=28,
         )
-        sound_dropdown.pack(anchor="w", padx=12, pady=(0, 12))
+        sound_dropdown.pack(side="left")
         
         # Очередь загрузок
         downloads_header = ctk.CTkFrame(content_frame, fg_color="transparent")
@@ -1165,6 +1229,9 @@ class App:
                     
                     # Сохраняем данные
                     self.save_auth_data()
+                    
+                    # Очищаем загрузки если сменился пользователь
+                    self.ensure_downloads_owner(self.user_data.get('id'))
                     
                     # Переключаем UI
                     self.clear_ui()
