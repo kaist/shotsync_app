@@ -277,7 +277,7 @@ class App:
     
     async def websocket_handler(self):
         """Асинхронный обработчик вебсокета"""
-        ws_url = f"ws://127.0.0.1:80/ws/app/?api_key={self.api_key}"
+        ws_url = f"wss://shotsync.ru/ws/app/?api_key={self.api_key}"
         print(f"Подключение к вебсокету: {ws_url}")
         
         try:
